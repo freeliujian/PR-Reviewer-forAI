@@ -1,0 +1,281 @@
+name: AI Code Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+jobs:
+  ai-review:
+    runs-on: ubuntu-latest
+    # 审查失败不阻塞 PR 合并
+    continue-on-error: true
+    steps:
+      - name: AI Review
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+
+      - name: Run AI Review
+        env:
+          GITEA_URL: ${{ github.server_url }}
+          GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          MOONSHOT_API_KEY: ${{ secrets.MOONSHOT_API_KEY }}
+          MOONSHOT_MODEL: ${{ vars.MOONSHOT_MODEL || 'moonshot-v1-8k' }}
+          MAX_DIFF_LENGTH: ${{ vars.MAX_DIFF_LENGTH || '30000' }}
+        run: |
+          node - <<'SCRIPT'
+          const GITEA_URL = process.env.GITEA_URL;
+          const GITEA_TOKEN = process.env.GITEA_TOKEN;
+          const REPO_OWNER = process.env.REPO_OWNER;
+          const REPO_NAME = process.env.REPO_NAME;
+          const PR_NUMBER = process.env.PR_NUMBER;
+          const PR_TITLE = process.env.PR_TITLE || '';
+          const PR_BODY = process.env.PR_BODY || '';
+          const MOONSHOT_API_KEY = process.env.MOONSHOT_API_KEY;
+          const MOONSHOT_MODEL = process.env.MOONSHOT_MODEL || 'moonshot-v1-8k';
+          const MAX_DIFF_LENGTH = parseInt(process.env.MAX_DIFF_LENGTH || '30000', 10);
+
+          const BOT_SIGNATURE = '<!-- ai-pr-reviewer-gitea -->';
+
+          const IGNORE_PATTERNS = [
+            'package-lock.json', 'yarn.lock', 'pnpm-lock.yaml',
+            '*.min.js', '*.min.css', '*.map', '*.snap',
+            'dist/', 'build/', 'node_modules/', '.git/',
+          ];
+
+          // ── Gitea API helpers ──
+
+          async function giteaAPI(path, options = {}) {
+            const url = `${GITEA_URL}/api/v1/repos/${REPO_OWNER}/${REPO_NAME}${path}`;
+            const res = await fetch(url, {
+              ...options,
+              headers: {
+                'Authorization': `token ${GITEA_TOKEN}`,
+                'Content-Type': 'application/json',
+                ...options.headers,
+              },
+            });
+            if (!res.ok) {
+              const text = await res.text();
+              throw new Error(`Gitea API ${res.status}: ${text}`);
+            }
+            return res;
+          }
+
+          async function getDiff() {
+            const res = await giteaAPI(`/pulls/${PR_NUMBER}.diff`, {
+              headers: { 'Accept': 'text/plain' },
+            });
+            return res.text();
+          }
+
+          async function getChangedFiles() {
+            const res = await giteaAPI(`/pulls/${PR_NUMBER}/files`);
+            return res.json();
+          }
+
+          async function getComments() {
+            const res = await giteaAPI(`/issues/${PR_NUMBER}/comments`);
+            return res.json();
+          }
+
+          async function createComment(body) {
+            await giteaAPI(`/issues/${PR_NUMBER}/comments`, {
+              method: 'POST',
+              body: JSON.stringify({ body }),
+            });
+          }
+
+          async function updateComment(commentId, body) {
+            await giteaAPI(`/issues/comments/${commentId}`, {
+              method: 'PATCH',
+              body: JSON.stringify({ body }),
+            });
+          }
+
+          // ── Comment management (idempotent) ──
+
+          async function findBotComment() {
+            const comments = await getComments();
+            return comments.find(c => c.body && c.body.includes(BOT_SIGNATURE));
+          }
+
+          async function postOrUpdate(body) {
+            const tagged = `${BOT_SIGNATURE}\n${body}`;
+            const existing = await findBotComment();
+            if (existing) {
+              await updateComment(existing.id, tagged);
+            } else {
+              await createComment(tagged);
+            }
+          }
+
+          // ── File filtering ──
+
+          function shouldIgnore(filename) {
+            return IGNORE_PATTERNS.some(pattern => {
+              if (pattern.endsWith('/')) {
+                return filename.startsWith(pattern) || filename.includes('/' + pattern);
+              }
+              if (pattern.startsWith('*.')) {
+                return filename.endsWith(pattern.slice(1));
+              }
+              return filename === pattern || filename.endsWith('/' + pattern);
+            });
+          }
+
+          // ── Moonshot AI call ──
+
+          async function callMoonshot(systemPrompt, userPrompt) {
+            const res = await fetch('https://api.moonshot.cn/v1/chat/completions', {
+              method: 'POST',
+              headers: {
+                'Authorization': `Bearer ${MOONSHOT_API_KEY}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                model: MOONSHOT_MODEL,
+                temperature: 0.3,
+                messages: [
+                  { role: 'system', content: systemPrompt },
+                  { role: 'user', content: userPrompt },
+                ],
+              }),
+            });
+            if (!res.ok) {
+              const text = await res.text();
+              throw new Error(`Moonshot API ${res.status}: ${text}`);
+            }
+            const data = await res.json();
+            return data.choices[0].message.content || '';
+          }
+
+          // ── Prompts (reused from existing project) ──
+
+          const SYSTEM_PROMPT = `你是一位资深的代码审查专家，拥有 10 年以上的软件开发和代码审查经验。
+          你的审查风格严谨但友善，善于发现问题并给出建设性的改进建议。
+
+          ## 审查规则
+          - 只关注代码变更部分，不要评论未修改的代码
+          - 对于明确的问题给出具体的修复建议和示例代码
+          - 不要重复 diff 中已有的代码，用简洁的描述代替
+          - 用中文输出，代码部分保持原样`;
+
+          const REVIEW_PROMPT = (title, body, diff, fileCount) => `## 审查任务
+
+          请对以下 Pull Request 进行全面的代码审查。
+
+          ### PR 信息
+          - **标题**: ${title}
+          - **描述**: ${body || '（无描述）'}
+          - **变更文件数**: ${fileCount}
+
+          ### 代码变更
+          \`\`\`diff
+          ${diff}
+          \`\`\`
+
+          ### 审查维度
+          请从以下维度逐一分析：
+          1. **代码质量** - 可读性、命名规范、代码风格一致性
+          2. **潜在 Bug** - 逻辑错误、边界条件、空值处理、类型安全
+          3. **安全性** - SQL 注入、XSS、敏感信息泄露、权限校验
+          4. **性能** - 不必要的计算、内存泄漏、N+1 查询
+          5. **设计** - 职责划分、模块耦合度、可扩展性
+
+          ### 输出格式
+          **总体评价**：一句话总结
+
+          **详细审查**：
+          | 文件 | 级别 | 说明 |
+          |------|------|------|
+          | file.js:L10 | ❌ 必须修复 | 具体问题描述 |
+          | file.js:L20 | ⚠️ 建议改进 | 改进建议 |
+          | file.js:L30 | ✅ 写得好 | 值得肯定的地方 |
+
+          **改进建议**：（如有必须修复的问题，给出修复代码示例）
+
+          **总体评分**：优秀 / 良好 / 一般 / 需要修改`;
+
+          // ── Main ──
+
+          async function main() {
+            if (!MOONSHOT_API_KEY) {
+              console.error('MOONSHOT_API_KEY is not set');
+              process.exit(1);
+            }
+            if (!GITEA_TOKEN) {
+              console.error('GITEA_TOKEN is not set');
+              process.exit(1);
+            }
+
+            console.log(`Reviewing PR #${PR_NUMBER}: "${PR_TITLE}"`);
+
+            // 1. Post pending comment
+            await postOrUpdate('## 🤖 AI 代码审查报告\n\n⏳ AI 正在审查此 PR，请稍候...');
+
+            // 2. Get diff and files
+            let diff, files;
+            try {
+              [diff, files] = await Promise.all([getDiff(), getChangedFiles()]);
+            } catch (err) {
+              await postOrUpdate(`## 🤖 AI 代码审查报告\n\n❌ 无法获取 PR 数据: ${err.message}`);
+              return;
+            }
+
+            if (!diff || diff.trim().length === 0) {
+              await postOrUpdate('## 🤖 AI 代码审查报告\n\n此 PR 没有代码变更，无需审查。');
+              return;
+            }
+
+            // 3. Filter files
+            const filtered = (files || []).filter(f =>
+              f.status !== 'removed' && !shouldIgnore(f.filename)
+            );
+
+            if (filtered.length === 0) {
+              await postOrUpdate('## 🤖 AI 代码审查报告\n\n此 PR 的变更文件均为自动生成或锁文件，已跳过审查。');
+              return;
+            }
+
+            // 4. Truncate diff if too long
+            let truncated = false;
+            if (diff.length > MAX_DIFF_LENGTH) {
+              diff = diff.slice(0, MAX_DIFF_LENGTH);
+              truncated = true;
+            }
+
+            // 5. Call AI
+            let review;
+            try {
+              review = await callMoonshot(
+                SYSTEM_PROMPT,
+                REVIEW_PROMPT(PR_TITLE, PR_BODY, diff, filtered.length)
+              );
+            } catch (err) {
+              await postOrUpdate(`## 🤖 AI 代码审查报告\n\n❌ AI 审查出错: ${err.message}`);
+              return;
+            }
+
+            // 6. Post result
+            const header = '## 🤖 AI 代码审查报告\n\n> 由 Moonshot AI 自动生成，仅供参考，不影响 PR 合并。\n\n---\n\n';
+            const stats = [
+              `📁 审查文件数: ${filtered.length}`,
+              truncated ? '⚠️ diff 过长已截断' : '',
+            ].filter(Boolean).join('\n');
+            const footer = `\n\n---\n<details>\n<summary>审查详情</summary>\n\n${stats}\n</details>`;
+
+            await postOrUpdate(header + review + footer);
+            console.log(`PR #${PR_NUMBER} review completed.`);
+          }
+
+          main().catch(err => {
+            console.error('Review failed:', err);
+            process.exit(1);
+          });
+          SCRIPT
